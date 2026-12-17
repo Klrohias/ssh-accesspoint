@@ -1,0 +1,22 @@
+services:
+  tunnel:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "2222:2222"
+    volumes:
+      - ./config.toml:/config.toml:ro
+      - host-keys:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    networks: [backend]
+
+volumes:
+  host-keys:
+
+networks:
+  backend:
+    external: true
+    name: ${DOCKER_NETWORK:-backend}
