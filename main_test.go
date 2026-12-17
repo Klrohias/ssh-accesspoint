@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
 	"io"
 	"net"
@@ -59,9 +60,14 @@ func TestTunnel(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	if _, err := c.NewSession(); err == nil {
-		t.Fatal("accepted session")
+	cmd, err := c.NewSession()
+	if err != nil {
+		t.Fatal(err)
 	}
+	if err := cmd.Start("id"); err == nil {
+		t.Fatal("accepted command")
+	}
+	cmd.Close()
 	if _, err := c.Listen("tcp", "127.0.0.1:0"); err == nil {
 		t.Fatal("accepted reverse forward")
 	}
@@ -89,5 +95,51 @@ func TestTunnel(t *testing.T) {
 	b, err := io.ReadAll(conn)
 	if err != nil || string(b) != "reply:hello" {
 		t.Fatalf("%q %v", b, err)
+	}
+
+	viewer, err := login("alice", user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer viewer.Close()
+	session, err := viewer.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	in, err := session.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := session.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := session.RequestPty("xterm", 24, 80, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.Shell(); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(out)
+	for _, want := range []string{"Total: 16 B", "0 B/s"} {
+		frame, err := reader.ReadString(']')
+		if err != nil || !strings.Contains(frame, want) {
+			t.Fatalf("expected %s in %q: %v", want, frame, err)
+		}
+	}
+	if _, err := io.WriteString(in, "q"); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.Wait(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestQuantity(t *testing.T) {
+	for n, want := range map[float64]string{0: "0 B", 1023: "1023 B", 1024: "1.00 KiB", 1.5 * 1024 * 1024: "1.50 MiB", 1 << 30: "1.00 GiB"} {
+		if got := quantity(n); got != want {
+			t.Errorf("%v: got %s, want %s", n, got, want)
+		}
 	}
 }

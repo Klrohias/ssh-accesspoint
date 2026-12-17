@@ -90,7 +90,12 @@ func hostKey(path string) (ssh.Signer, error) {
 	return ssh.ParsePrivateKey(data)
 }
 
-func serverConfig(data []byte) (*ssh.ServerConfig, error) {
+type server struct {
+	*ssh.ServerConfig
+	stats map[string]*traffic
+}
+
+func serverConfig(data []byte) (*server, error) {
 	var cfg struct {
 		Users []struct {
 			Username  string `toml:"username"`
@@ -116,18 +121,23 @@ func serverConfig(data []byte) (*ssh.ServerConfig, error) {
 	if len(keys) == 0 {
 		return nil, errors.New("no users configured")
 	}
-	return &ssh.ServerConfig{MaxAuthTries: 4, PublicKeyCallback: func(m ssh.ConnMetadata, k ssh.PublicKey) (*ssh.Permissions, error) {
+	stats := make(map[string]*traffic)
+	for name := range keys {
+		stats[name] = new(traffic)
+	}
+	config := &ssh.ServerConfig{MaxAuthTries: 4, PublicKeyCallback: func(m ssh.ConnMetadata, k ssh.PublicKey) (*ssh.Permissions, error) {
 		if want := keys[m.User()]; want != nil && bytes.Equal(want.Marshal(), k.Marshal()) {
 			return nil, nil
 		}
 		return nil, errors.New("unauthorized")
-	}}, nil
+	}}
+	return &server{config, stats}, nil
 }
 
-func serve(c net.Conn, cfg *ssh.ServerConfig) {
+func serve(c net.Conn, cfg *server) {
 	defer c.Close()
 	c.SetDeadline(time.Now().Add(15 * time.Second))
-	conn, channels, requests, err := ssh.NewServerConn(c, cfg)
+	conn, channels, requests, err := ssh.NewServerConn(c, cfg.ServerConfig)
 	if err != nil {
 		return
 	}
@@ -136,15 +146,23 @@ func serve(c net.Conn, cfg *ssh.ServerConfig) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go ssh.DiscardRequests(requests)
+	stats := cfg.stats[conn.User()]
 	slots := make(chan struct{}, 64)
 	for ch := range channels {
-		if ch.ChannelType() != "direct-tcpip" {
-			ch.Reject(ssh.UnknownChannelType, "only TCP forwarding allowed")
+		if ch.ChannelType() != "direct-tcpip" && ch.ChannelType() != "session" {
+			ch.Reject(ssh.UnknownChannelType, "unsupported channel")
 			continue
 		}
 		select {
 		case slots <- struct{}{}:
-			go func() { defer func() { <-slots }(); forward(ctx, ch) }()
+			go func() {
+				defer func() { <-slots }()
+				if ch.ChannelType() == "session" {
+					dashboard(ch, stats)
+				} else {
+					forward(ctx, ch, stats)
+				}
+			}()
 		default:
 			ch.Reject(ssh.ResourceShortage, "too many channels")
 		}
@@ -159,7 +177,7 @@ type destination struct {
 	OriginPort uint32
 }
 
-func forward(ctx context.Context, ch ssh.NewChannel) {
+func forward(ctx context.Context, ch ssh.NewChannel, stats *traffic) {
 	var d destination
 	if ssh.Unmarshal(ch.ExtraData(), &d) != nil || d.Host == "" || len(d.Host) > 255 || d.Port == 0 || d.Port > 65535 {
 		ch.Reject(ssh.Prohibited, "invalid destination")
@@ -180,17 +198,19 @@ func forward(ctx context.Context, ch ssh.NewChannel) {
 	}
 	defer stream.Close()
 	go ssh.DiscardRequests(reqs)
+	stats.active.Add(1)
+	defer stats.active.Add(-1)
 	// Keep the response path open after a client sends EOF.
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if _, err := io.Copy(target, stream); err != nil {
+		if _, err := io.Copy(meter{target, &stats.up}, stream); err != nil {
 			target.Close()
 			return
 		}
 		target.(*net.TCPConn).CloseWrite()
 	}()
-	if _, err := io.Copy(stream, target); err != nil {
+	if _, err := io.Copy(meter{stream, &stats.down}, target); err != nil {
 		return
 	}
 	stream.CloseWrite()
